@@ -3,16 +3,20 @@ export const INTERVALS=[1,3,7,14], MASTER=.8, PASS=.6, RECENT=8, BUDGET=15, REVI
 export const SUBJECTS=['english','logic','finalcut','color'];
 export function makeBackup(events,exportedAt=new Date().toISOString()){return{formatVersion:1,exportedAt,events:JSON.parse(JSON.stringify(events))}}
 export async function persistRestore(events,persist){await persist(events); return events}
+export function createWriteQueue(){let tail=Promise.resolve();return work=>{const result=tail.then(work);tail=result.catch(()=>{});return result}}
 export function readBackup(payload){if(!payload||!Number.isInteger(payload.formatVersion)||payload.formatVersion!==1||!Array.isArray(payload.events))throw Error('지원하지 않는 백업 형식이에요.');
   const validDay=value=>typeof value==='string'&&/^\d{4}-\d{2}-\d{2}$/.test(value)&&!Number.isNaN(Date.parse(value+'T00:00:00Z'));
   const valid=e=>{if(!e||typeof e!=='object'||Array.isArray(e)||!SUBJECTS.includes(e.subject)||!validDay(e.day))return false;
     const text=key=>typeof e[key]==='string'&&e[key].length>0, score=()=>typeof e.score==='number'&&Number.isFinite(e.score)&&e.score>=0&&e.score<=1;
-    if(e.type==='start_choice')return e.mode==='basic';
-    if(e.type==='answer')return text('item')&&typeof e.ok==='boolean'&&['lesson','review','diag'].includes(e.mode);
+    if(e.type==='start_choice')return ['basic','diag'].includes(e.mode);
+    if(e.type==='answer')return text('item')&&typeof e.ok==='boolean'&&['lesson','review','diag','month'].includes(e.mode);
     if(e.type==='lesson_done')return text('lesson')&&score();
-    if(e.type==='review_done')return text('concept')&&score()&&Array.isArray(e.items)&&e.items.every(x=>typeof x==='string');
+    if(e.type==='review_done')return text('concept')&&score()&&(e.items===undefined||Array.isArray(e.items)&&e.items.every(x=>typeof x==='string'));
     if(e.type==='check')return text('lesson')&&Number.isInteger(e.idx)&&e.idx>=0&&typeof e.done==='boolean';
     if(e.type==='known')return Array.isArray(e.concepts)&&e.concepts.length>0&&e.concepts.every(x=>typeof x==='string');
+    if(e.type==='session_start')return text('session')&&['diag','month'].includes(e.kind)&&Array.isArray(e.items)&&e.items.every(x=>typeof x==='string');
+    if(e.type==='session_block')return text('session')&&Array.isArray(e.items)&&e.items.every(x=>typeof x==='string');
+    if(e.type==='session_end')return text('session')&&!!e.result&&typeof e.result==='object'&&!Array.isArray(e.result);
     return false};
   const events=payload.events.filter(valid);
   return{events,rejectedCount:payload.events.length-events.length}}
@@ -28,37 +32,28 @@ export function buildContent(data){const concepts={},lessons={},items={};
       if(use==='lesson')lessons[c.id].quiz.push(id)}}for(const p of data.practice||[])lessons[p.id]={id:p.id,kind:'practice',title:p.title,concepts:p.requires,minutes:p.minutes??25,body:p.body,checklist:p.checklist};
   return{subject:data.subject,name:data.name,base_target:data.monthTarget,concepts,lessons,items,order:data.order}}
 const fresh=()=>({att:[],passed:false,known:false,known_day:null,stage:0,due:null,weak:false,learned:null});
-export function replay(ct,events){const S={started:null,start_day:null,c:Object.fromEntries(Object.keys(ct.concepts).map(k=>[k,fresh()])),done:{},checks:{},minutes:{},sessions:{},reviews:{},review_items:Object.fromEntries(Object.keys(ct.concepts).map(k=>[k,[]]))};
-  for(const e of events){if(e.subject!==ct.subject)continue;
+export function replay(ct,events){const S={started:null,start_day:null,c:Object.fromEntries(Object.keys(ct.concepts).map(k=>[k,fresh()])),done:{},checks:{},minutes:{},sessions:{},evals:{},reviews:{},review_items:Object.fromEntries(Object.keys(ct.concepts).map(k=>[k,[]]))};
+  const instant=e=>{const n=Date.parse(e.t||'');return Number.isFinite(n)?n:-8640000000000000};
+  const ordered=events.map((e,i)=>({e,i})).sort((a,b)=>String(a.e.day||'').localeCompare(String(b.e.day||''))||instant(a.e)-instant(b.e)||a.i-b.i).map(x=>x.e);
+  for(const e of ordered){if(e.subject!==ct.subject)continue;
     try{const c=S.c[e.concept];
-      if(e.type==='start_choice'){if(!S.started){S.started=e.mode;
-          S.start_day=e.day}}else if(e.type==='answer'){if(e.session&&S.sessions[e.session]?.end==null)S.sessions[e.session].ans[e.item]=!!e.ok;
-        if(e.mode!=='diag'&&c)c.att.push([e.day,!!e.ok])}else if(e.type==='lesson_done'){const L=ct.lessons[e.lesson];
-        if(!L)continue;
-        if(!S.done[L.id]){S.done[L.id]=e.day;
-          S.minutes[e.day]=(S.minutes[e.day]||0)+L.minutes}for(const id of L.concepts){const x=S.c[id];
-          x.learned ||=e.day;
-          x.stage=0;
-          x.due=addDays(e.day,1);
-          if(e.score>=PASS)x.passed=true,x.weak=false}}else if(e.type==='review_done'&&c){S.review_items[e.concept].push(...(e.items||[]));
-        S.minutes[e.day]=(S.minutes[e.day]||0)+REVIEW_MIN;
-        S.reviews[e.day]=(S.reviews[e.day]||0)+1;
-        if(e.score>=MASTER){c.passed=true;
-          c.weak=false;
-          c.stage++;
-          c.due=c.stage<INTERVALS.length?addDays(e.day,INTERVALS[c.stage]):null}else if(e.score>=PASS){c.passed=true;
-          c.weak=false;
-          c.due=addDays(e.day,INTERVALS[Math.min(c.stage,INTERVALS.length-1)])}else{c.stage=0;
-          c.due=addDays(e.day,1)}}else if(e.type==='check'){const L=ct.lessons[e.lesson];
-        if(!L)continue;
-        const set=new Set(S.checks[L.id]||[]);
-        e.done?set.add(e.idx):set.delete(e.idx);
-        S.checks[L.id]=[...set].sort((a,b)=>a-b);
-        if(set.size>=L.checklist.length&&!S.done[L.id]){S.done[L.id]=e.day;
-          S.minutes[e.day]=(S.minutes[e.day]||0)+L.minutes}}else if(e.type==='known')for(const id of e.concepts){S.c[id].known=true;
-        S.c[id].passed=true;
-        S.c[id].known_day||=e.day;
-        S.c[id].due=null}}catch{}}
+      if(e.type==='start_choice'){if(!S.started||e.mode==='diag'){S.started=e.mode==='diag'?'basic':e.mode;S.start_day=e.day}}
+      else if(e.type==='answer'){if(e.session&&S.sessions[e.session]?.end==null)S.sessions[e.session].ans[e.item]=!!e.ok;
+        if(e.mode!=='diag'&&c)c.att.push([e.day,!!e.ok])}
+      else if(e.type==='lesson_done'){const L=ct.lessons[e.lesson];if(!L)continue;
+        if(!S.done[L.id]){S.done[L.id]=e.day;S.minutes[e.day]=(S.minutes[e.day]||0)+L.minutes}
+        for(const id of L.concepts){const x=S.c[id];x.learned||=e.day;x.stage=0;x.due=addDays(e.day,1);if(e.score>=PASS)x.passed=true,x.weak=false}}
+      else if(e.type==='review_done'&&c){S.review_items[e.concept].push(...(e.items||[]));S.minutes[e.day]=(S.minutes[e.day]||0)+REVIEW_MIN;S.reviews[e.day]=(S.reviews[e.day]||0)+1;
+        if(e.score>=MASTER){c.passed=true;c.weak=false;c.stage++;c.due=c.stage<INTERVALS.length?addDays(e.day,INTERVALS[c.stage]):null}
+        else if(e.score>=PASS){c.passed=true;c.weak=false;c.due=addDays(e.day,INTERVALS[Math.min(c.stage,INTERVALS.length-1)])}else{c.stage=0;c.due=addDays(e.day,1)}}
+      else if(e.type==='check'){const L=ct.lessons[e.lesson];if(!L)continue;const set=new Set(S.checks[L.id]||[]);e.done?set.add(e.idx):set.delete(e.idx);S.checks[L.id]=[...set].sort((a,b)=>a-b);
+        if(set.size>=L.checklist.length&&!S.done[L.id]){S.done[L.id]=e.day;S.minutes[e.day]=(S.minutes[e.day]||0)+L.minutes}}
+      else if(e.type==='known'){for(const id of e.concepts||[])if(S.c[id]){S.c[id].known=true;S.c[id].passed=true;S.c[id].known_day||=e.day;S.c[id].due=null}}
+      else if(e.type==='session_start'&&typeof e.session==='string'&&['diag','month'].includes(e.kind))S.sessions[e.session]={id:e.session,kind:e.kind,month:e.month,blocks:[Array.isArray(e.items)?e.items:[]],ans:{},end:null,day:e.day};
+      else if(e.type==='session_block'&&S.sessions[e.session]&&Array.isArray(e.items))S.sessions[e.session].blocks.push(e.items);
+      else if(e.type==='session_end'&&S.sessions[e.session]){const session=S.sessions[e.session];session.end=e.result;
+        if(session.kind==='month'&&e.result&&typeof e.result==='object'){S.evals[session.month]=e.result;for(const id of Array.isArray(e.result.wrong)?e.result.wrong:[])if(S.c[id]){S.c[id].weak=true;S.c[id].stage=0;S.c[id].due=e.day}}}
+    }catch{}}
   return S}
 export function status(ct,S,id){const c=S.c[id],a=c.att.slice(-RECENT),ok=a.filter(x=>x[1]).length,n=a.length;
   if(c.known&&!c.weak)return'known';

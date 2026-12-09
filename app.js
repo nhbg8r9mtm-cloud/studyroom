@@ -1,6 +1,9 @@
 import * as E from './engine.js';
 const $=s=>document.querySelector(s), app=$('#app'), STORE='studyroom-phone', FORMAT=1, tabs=[['today','오늘','🏠'],['english','영어','🔤'],['logic','Logic','🎚️'],['finalcut','Final Cut','🎬'],['color','색보정','🎨'],['settings','설정','⚙️']];
-let data={},events=[],page='today',warning='',quizBusy=false,storageReadFailed=false,solvingQuiz=false,pendingReload=false,reloadHandled=false;
+let data={},events=[],page='today',warning='',quizBusy=false,storageReadFailed=false,solvingQuiz=false,pendingReload=false,pendingRefresh=false,reloadHandled=false;
+let syncBusy=false,syncAgain=false,syncNote='';
+const queueWrite=E.createWriteQueue();
+const SYNC_CODE='studyroom-sync-code',SYNC_CURSOR='studyroom-sync-cursor',SYNC_TIME='studyroom-sync-time',SYNC_IDS='studyroom-sync-ids';
 const STORAGE_WARNING='기록 저장소를 읽지 못했어요. 백업을 복원하거나 앱을 다시 열 때까지 기록을 저장할 수 없어요.';
 function warn(message){warning=storageReadFailed?STORAGE_WARNING:message}
 const day=()=>{const d=new Date();
@@ -22,12 +25,15 @@ async function load(){try{db=await openDb();
     try{events=JSON.parse(localStorage.getItem(STORE)||'{"events":[]}').events||[]}catch{events=[];
       storageReadFailed=true;
       warning=STORAGE_WARNING}}}
-async function save(ev){const next=[...events,{...ev,day:day()}],payload={formatVersion:FORMAT,events:next,updatedAt:new Date().toISOString()};
+async function persistEvents(next){const payload={formatVersion:FORMAT,events:next,updatedAt:new Date().toISOString()};
+  if(db)await new Promise((resolve,reject)=>{const tx=db.transaction('state','readwrite'); tx.objectStore('state').put(payload,'main'); tx.oncomplete=resolve; tx.onerror=()=>reject(tx.error); tx.onabort=()=>reject(tx.error)});
+  else localStorage.setItem(STORE,JSON.stringify(payload));
+  events=next}
+async function save(ev){const bytes=crypto.getRandomValues(new Uint8Array(16)),id=[...bytes].map(x=>x.toString(16).padStart(2,'0')).join('');
   if(storageReadFailed){warning=STORAGE_WARNING; render(); return false}
-  try{if(db)await new Promise((resolve,reject)=>{const tx=db.transaction('state','readwrite'); tx.objectStore('state').put(payload,'main'); tx.oncomplete=resolve; tx.onerror=()=>reject(tx.error); tx.onabort=()=>reject(tx.error)});
-    else localStorage.setItem(STORE,JSON.stringify(payload));
-    events=next;
+  try{await queueWrite(async()=>{const next=[...events,{...ev,id,day:day(),t:new Date().toISOString()}];await persistEvents(next)});
     warning='';
+    syncNow();
     return true}catch(err){warning='기록 저장에 실패했어요. 저장 공간을 확인하고 백업해 주세요.';
     render();
     return false}}
@@ -41,6 +47,7 @@ function render(){renderTabs();
   $('#version').textContent=window.PHONE_VERSION||'';
   app.replaceChildren();
   if(warning)app.append(node('div',{class:'banner'},warning));
+  if(syncNote)app.append(node('div',{class:'banner'},syncNote));
   if(page==='today')home();
   else if(page==='settings')settings();
   else subject(page)}
@@ -164,13 +171,34 @@ function quiz(s,items,mode,id){let i=0,score=0,chosen=[]; solvingQuiz=true;
 function speak(text,box){const fallback=()=>{if(!box.querySelector('.speech-fallback'))box.append(node('p',{class:'muted speech-fallback'},`듣기 기능을 사용할 수 없어요. 문장: ${text}`))};
   if(!('speechSynthesis'in window)||!('SpeechSynthesisUtterance'in window)){fallback(); return}
   try{const u=new SpeechSynthesisUtterance(text); u.lang='en-US'; u.onerror=fallback; speechSynthesis.speak(u)}catch{fallback()}}
-function settings(){const box=card(node('h2',{},'기록과 백업'),node('p',{class:'muted'},`저장한 답·수업 기록 ${events.length}개 · 이 기기에만 저장돼요.`),btn('JSON 백업 저장 / 공유',backup,'primary'));
+function settings(){const linked=!!localStorage.getItem(SYNC_CODE),last=localStorage.getItem(SYNC_TIME),box=card(node('h2',{},'기록과 백업'),node('p',{class:'muted'},`저장한 답·수업 기록 ${events.length}개`),btn('JSON 백업 저장 / 공유',backup,'primary'));
+  box.append(node('h3',{},'맥과 기록 맞추기'),node('p',{class:'muted'},linked?`연결됨 · 마지막 맞춤 ${last?new Date(last).toLocaleString('ko-KR'):'아직 맞춘 적이 없어요'}`:'맥에서 복사한 연결 코드를 한 번 붙여 넣으세요.'));
+  if(linked)box.append(btn('연결 끊기',()=>{localStorage.removeItem(SYNC_CODE);localStorage.removeItem(SYNC_CURSOR);localStorage.removeItem(SYNC_TIME);syncNote='연결을 끊었어요.';render()},'small'));
+  else{const code=node('textarea',{class:'input',placeholder:'연결 코드 붙여 넣기',rows:'3',autocomplete:'off',autocapitalize:'off',spellcheck:'false'});
+    box.append(code,btn('연결하기',()=>{try{window.StudySync.parseCode(code.value.trim());localStorage.setItem(SYNC_CODE,code.value.trim());localStorage.setItem(SYNC_CURSOR,'0');code.value='';syncNote='연결했어요. 기록을 맞추는 중이에요.';syncNow();render()}catch{syncNote='연결 코드를 확인해 주세요.';render()}},'small'))}
   const file=node('input',{type:'file',accept:'application/json,.json',class:'input'});
   file.addEventListener('change',()=>restore(file.files?.[0]));
   box.append(node('p',{},'백업 파일에서 복원'),file,btn('복원하기',()=>restore(file.files?.[0])));
   box.append(node('p',{class:'muted'},'사파리와 홈 화면 앱은 기록이 따로라, 홈 화면에 추가한 뒤에는 홈 화면 앱으로만 쓰세요.'));
   if(!localStorage.getItem('phone-home-tip'))box.append(node('div',{class:'banner'},'아이폰 Safari: 공유 버튼 → 홈 화면에 추가를 선택하면 앱처럼 열 수 있어요.',btn('확인',()=>{localStorage.setItem('phone-home-tip','1'); render()},'small')));
   app.append(box)}
+
+async function syncNow(){if(syncBusy){syncAgain=true;return}const code=localStorage.getItem(SYNC_CODE);if(!code||storageReadFailed||!window.StudySync)return;
+  syncBusy=true;
+  try{const normalized=await window.StudySync.normalizeEvents(events);
+    let ids=[],idsValid=true;try{ids=JSON.parse(localStorage.getItem(SYNC_IDS)||'[]');if(!Array.isArray(ids)){ids=[];idsValid=false}}catch{idsValid=false}
+    const reconciled=await window.StudySync.reconcileState(normalized,Number(localStorage.getItem(SYNC_CURSOR)||0),ids,idsValid);
+    ids=reconciled.ids;
+    if(reconciled.reset)localStorage.setItem(SYNC_CURSOR,'0');
+    const result=await window.StudySync.sync({events:normalized,code,cursor:Number(localStorage.getItem(SYNC_CURSOR)||0),ids,append:async fresh=>{
+      await queueWrite(async()=>{const known=new Set((await window.StudySync.normalizeEvents(events)).map(e=>e.id));const add=fresh.filter(e=>!known.has(e.id));if(add.length)await persistEvents([...events,...add])});
+      if(!solvingQuiz)render();else pendingRefresh=true;
+    }});
+    localStorage.setItem(SYNC_IDS,JSON.stringify([...new Set([...ids,...result.ids])]));localStorage.setItem(SYNC_TIME,result.syncedAt);localStorage.setItem(SYNC_CURSOR,String(result.cursor));syncNote='';
+  }catch{syncNote='연결할 수 없어 기록은 이 기기에 저장했어요. 다음에 다시 맞출게요.'}
+  finally{syncBusy=false;if(page==='settings'&&!solvingQuiz)render();if(syncAgain){syncAgain=false;if(!document.hidden)setTimeout(syncNow,0)}}}
+
+document.addEventListener('visibilitychange',()=>{if(!document.hidden)syncNow()});
 async function backup(){const payload=E.makeBackup(events),blob=new Blob([JSON.stringify(payload,null,2)],{type:'application/json'}),file=new File([blob],`공부방-백업-${day()}.json`,{type:'application/json'});
   let shared=false;
   if(navigator.share){try{if(navigator.canShare?.({files:[file]})){await navigator.share({files:[file],title:'공부방 기록 백업'}); shared=true}}catch(err){if(err.name==='AbortError')return}}
@@ -187,10 +215,12 @@ async function restore(file){if(!file)return;
   try{const result=E.readBackup(JSON.parse(await file.text())),{events:next,rejectedCount}=result;
     if(!next.length){warn(`복원하지 않았어요. 유효한 기록이 없고 ${rejectedCount}개 항목을 거부했어요.`); render(); return}
     if(!confirm(`백업의 기록 ${next.length}개로 현재 기록을 바꿀까요? (거부한 항목 ${rejectedCount}개)`))return;
-    events=await E.persistRestore(next,async saved=>{if(db)await new Promise((resolve,reject)=>{const tx=db.transaction('state','readwrite'); tx.objectStore('state').put({formatVersion:FORMAT,events:saved,updatedAt:new Date().toISOString()},'main'); tx.oncomplete=resolve; tx.onerror=()=>reject(tx.error); tx.onabort=()=>reject(tx.error)});
-      else localStorage.setItem(STORE,JSON.stringify({formatVersion:FORMAT,events:saved,updatedAt:new Date().toISOString()}))});
+    events=await queueWrite(async()=>{const restored=await E.persistRestore(next,async saved=>{if(db)await new Promise((resolve,reject)=>{const tx=db.transaction('state','readwrite'); tx.objectStore('state').put({formatVersion:FORMAT,events:saved,updatedAt:new Date().toISOString()},'main'); tx.oncomplete=resolve; tx.onerror=()=>reject(tx.error); tx.onabort=()=>reject(tx.error)});
+      else localStorage.setItem(STORE,JSON.stringify({formatVersion:FORMAT,events:saved,updatedAt:new Date().toISOString()}))});events=restored;return restored});
+    localStorage.removeItem(SYNC_IDS);localStorage.setItem(SYNC_CURSOR,'0');
     storageReadFailed=false;
     warning=`백업 기록 ${next.length}개를 복원했어요. 거부한 항목 ${rejectedCount}개.`;
+    syncNow();
     render()}catch(err){warn('복원 실패: '+err.message);
     render()}}
 async function init(){try{for(const s of E.SUBJECTS){const r=await fetch(`content/${s}.json`);
@@ -204,6 +234,6 @@ async function init(){try{for(const s of E.SUBJECTS){const r=await fetch(`conten
     const last=localStorage.getItem('phone-backup-date');
     if(E.daysBetween(last||first,day())>7)warn('마지막 백업이 7일 넘었어요. 설정에서 기록을 백업해 주세요.');
     if(!localStorage.getItem('phone-home-tip'))page='settings';
-    render()}catch(e){app.replaceChildren(card(node('h2',{},'자료를 불러오지 못했어요'),node('p',{class:'muted'},e.message+' · 처음 열 때는 인터넷 연결이 필요해요. 다시 열어 주세요.')))}}
+    render();syncNow()}catch(e){app.replaceChildren(card(node('h2',{},'자료를 불러오지 못했어요'),node('p',{class:'muted'},e.message+' · 처음 열 때는 인터넷 연결이 필요해요. 다시 열어 주세요.')))}}
 init();
-function applyPendingReload(){if(pendingReload&&!solvingQuiz){pendingReload=false; location.reload()}}
+function applyPendingReload(){if(pendingRefresh&&!solvingQuiz){pendingRefresh=false;render()}if(pendingReload&&!solvingQuiz){pendingReload=false; location.reload()}}
